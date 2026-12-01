@@ -1,6 +1,6 @@
 use crate::diff::{Change, Content, Diff, DiffLine, LineKind, Row};
 use crate::display::{Column, DisplayList, Item, Layout};
-use crate::git::{BaseOption, Commit, Repo, Revision, RevisionKey};
+use crate::git::{BaseOption, Commit, Push, PushMode, Repo, Revision, RevisionKey};
 use crate::overscroll::Overscroll;
 use crate::review::{Carryover, Review};
 use crate::scrollbar::Scrollbar;
@@ -13,12 +13,13 @@ use crate::theme::{MONO_FONT, Theme};
 #[cfg(target_os = "macos")]
 use crate::voice::{self, VoiceCommand};
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, DispatchPhase,
-    Entity, FocusHandle, Focusable, HighlightStyle, Hsla, KeyBinding, KeyDownEvent, ListAlignment,
-    ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString, Stateful, StyledText,
-    Subscription, Task, TextLayout, TouchPhase, Window, actions, canvas, combine_highlights,
-    deferred, div, img, list, prelude::*, px, relative,
+    AnyElement, App, AsyncWindowContext, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle,
+    DispatchPhase, Entity, FocusHandle, Focusable, HighlightStyle, Hsla, KeyBinding, KeyDownEvent,
+    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, PromptLevel, ScrollDelta, ScrollHandle, ScrollWheelEvent,
+    SharedString, Stateful, StyledText, Subscription, Task, TextLayout, TouchPhase, WeakEntity,
+    Window, actions, canvas, combine_highlights, deferred, div, img, list, prelude::*, px,
+    relative,
 };
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -725,13 +726,13 @@ impl DiffView {
         }
         self.close_finish_panel(window, cx);
         let repo = self.repo.clone();
-        let opened = cx.background_spawn(async move { repo.open_pull_request() });
-        self.pull_request = Some(cx.spawn(async move |this, cx| {
-            let opened = opened.await;
+        self.pull_request = Some(cx.spawn_in(window, async move |this, cx| {
+            let opened = Self::push_and_open_pull_request(repo, this.clone(), cx).await;
             this.update(cx, |this, cx| {
                 this.pull_request = None;
                 let status = match opened {
-                    Ok(()) => "Opened the pull request in your browser".to_string(),
+                    Ok(true) => "Opened the pull request in your browser".to_string(),
+                    Ok(false) => "Didn't push: the branch has diverged from origin".to_string(),
                     Err(err) => format!("Couldn't open a pull request: {err}"),
                 };
                 this.show_status(status, cx);
@@ -739,6 +740,46 @@ impl DiffView {
             .ok();
         }));
         self.show_status("Pushing to origin…".to_string(), cx);
+    }
+
+    /// Returns false if the user declined to force push a diverged branch.
+    async fn push_and_open_pull_request(
+        repo: Repo,
+        this: WeakEntity<Self>,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<bool, String> {
+        let executor = cx.background_executor().clone();
+        let push = |mode| {
+            let repo = repo.clone();
+            executor.spawn(async move { repo.push(mode) })
+        };
+        if push(PushMode::FastForward).await? == Push::Diverged {
+            let answer = this
+                .update_in(cx, |_, window, cx| {
+                    window.prompt(
+                        PromptLevel::Warning,
+                        "Force push?",
+                        Some(
+                            "origin has commits that aren't on this branch, e.g. because it was \
+                             rebased. Force pushing (with lease) will replace them.",
+                        ),
+                        &["Force Push", "Cancel"],
+                        cx,
+                    )
+                })
+                .map_err(|err| err.to_string())?;
+            if answer.await != Ok(0) {
+                return Ok(false);
+            }
+            this.update(cx, |this, cx| {
+                this.show_status("Force pushing to origin…".to_string(), cx)
+            })
+            .map_err(|err| err.to_string())?;
+            push(PushMode::ForceWithLease).await?;
+        }
+        cx.background_spawn(async move { repo.open_pull_request() })
+            .await?;
+        Ok(true)
     }
 
     fn review_for(&self, key: &ViewKey) -> Option<&Review> {

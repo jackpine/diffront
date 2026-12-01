@@ -405,7 +405,11 @@ impl TextArea {
         if start == middle || middle == end {
             return;
         }
-        let swapped = format!("{}{}", &self.content[middle..end], &self.content[start..middle]);
+        let swapped = format!(
+            "{}{}",
+            &self.content[middle..end],
+            &self.content[start..middle]
+        );
         self.replace(start..end, &swapped, cx);
     }
 
@@ -630,9 +634,11 @@ impl Render for TextArea {
             .on_action(cx.listener(|this, _: &DocumentStart, _, cx| {
                 this.move_cursor(Motion::DocumentStart, cx)
             }))
-            .on_action(cx.listener(|this, _: &DocumentEnd, _, cx| {
-                this.move_cursor(Motion::DocumentEnd, cx)
-            }))
+            .on_action(
+                cx.listener(|this, _: &DocumentEnd, _, cx| {
+                    this.move_cursor(Motion::DocumentEnd, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &SelectDocumentStart, _, cx| {
                 this.select_with(Motion::DocumentStart, cx)
             }))

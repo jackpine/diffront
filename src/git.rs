@@ -36,6 +36,19 @@ pub struct Commit {
 }
 
 /// An entry in the commit list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PushMode {
+    FastForward,
+    ForceWithLease,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Push {
+    Pushed,
+    /// The remote branch has commits that aren't in HEAD, e.g. after a rebase.
+    Diverged,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Revision {
     Commit(Commit),
@@ -513,24 +526,33 @@ impl Repo {
         command
     }
 
-    /// Pushes the current branch to origin and opens a new pull request for it in the browser.
+    /// Pushes the current branch to origin, reporting a rejected non-fast-forward push as `Diverged`.
+    pub fn push(&self, mode: PushMode) -> Result<Push, String> {
+        let mut command = Command::new("git");
+        command
+            .current_dir(&self.root)
+            .args(["push", "--set-upstream"]);
+        if mode == PushMode::ForceWithLease {
+            command.arg("--force-with-lease");
+        }
+        command.args(["origin", "HEAD"]);
+        match Self::run(&mut command, &[0]) {
+            Ok(_) => Ok(Push::Pushed),
+            Err(err) if err.contains("(non-fast-forward)") => Ok(Push::Diverged),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Opens the current branch's pull request in the browser, starting a new one if none exists.
     pub fn open_pull_request(&self) -> Result<(), String> {
-        Self::run(
-            Command::new("git").current_dir(&self.root).args([
-                "push",
-                "--set-upstream",
-                "origin",
-                "HEAD",
-            ]),
-            &[0],
-        )?;
-        Self::run(
-            Command::new("gh")
-                .current_dir(&self.root)
-                .args(["pr", "create", "--web"]),
-            &[0],
-        )?;
-        Ok(())
+        let gh =
+            |args: &[&str]| Self::run(Command::new("gh").current_dir(&self.root).args(args), &[0]);
+        match gh(&["pr", "view", "--web"]) {
+            Err(err) if err.contains("no pull requests found") => {
+                gh(&["pr", "create", "--web"]).map(|_| ())
+            }
+            result => result.map(|_| ()),
+        }
     }
 
     fn run(command: &mut Command, ok_codes: &[i32]) -> Result<String, String> {
@@ -638,6 +660,23 @@ mod tests {
             "refs/remotes/origin/develop",
         ]);
         assert_eq!(repo.labels()[0], "origin/develop (default branch)");
+    }
+
+    #[test]
+    fn diverged_push_needs_force_with_lease() {
+        let remote = TestRepo::new("push-remote");
+        remote.git(&["checkout", "-q", "--detach"]);
+        let repo = TestRepo::new("push");
+        repo.git(&["remote", "add", "origin", remote.0.to_str().unwrap()]);
+        repo.git(&["fetch", "-q", "origin"]);
+        repo.git(&["reset", "-q", "--hard", "origin/main"]);
+        repo.commit("second");
+        let push = |mode| Repo::at(&repo.0).push(mode);
+        assert_eq!(push(PushMode::FastForward), Ok(Push::Pushed));
+
+        repo.git(&["commit", "-q", "--amend", "--allow-empty", "-m", "amended"]);
+        assert_eq!(push(PushMode::FastForward), Ok(Push::Diverged));
+        assert_eq!(push(PushMode::ForceWithLease), Ok(Push::Pushed));
     }
 
     #[test]
