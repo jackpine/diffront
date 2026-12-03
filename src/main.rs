@@ -21,33 +21,24 @@ use gpui::{
 };
 use review::Review;
 use text_area::TextArea;
-use view::{CopyComments, DiffView, FinishTarget, ShowSearch};
+use view::{CopyComments, DiffView, ShowSearch};
 
 actions!(diffront, [Quit]);
 
 const USAGE: &str = "\
 Review a git diff, leave inline comments, and copy them for an agent.
 
-Usage: diffront [--stdout] [git diff args...]
-
-  --stdout  Finish review prints the review to stdout instead of copying it.
+Usage: diffront [git diff args...]
 
 With no arguments, shows all uncommitted work: `git diff HEAD` plus untracked files.
 Otherwise arguments go to `git diff`, e.g. `diffront main...HEAD` or `diffront --cached`.";
 
 fn main() {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.as_slice(), [arg] if arg == "-h" || arg == "--help") {
         println!("{USAGE}");
         return;
     }
-    let finish_target = match args.iter().position(|arg| arg == "--stdout") {
-        Some(ix) => {
-            args.remove(ix);
-            FinishTarget::Stdout
-        }
-        None => FinishTarget::Clipboard,
-    };
     let (repo, review) = match load_review(&args) {
         Ok(loaded) => loaded,
         Err(err) => {
@@ -93,7 +84,7 @@ fn main() {
             },
             |window, cx| {
                 cx.new(|cx| {
-                    let view = DiffView::new(review, repo, args, finish_target, window, cx);
+                    let view = DiffView::new(review, repo, args, window, cx);
                     #[cfg(target_os = "macos")]
                     {
                         view.listen_for_voice_commands(window, cx);

@@ -11,7 +11,6 @@ cargo install --path .
 diffront                  # all uncommitted work: `git diff HEAD` plus untracked files
 diffront main...HEAD      # anything else is passed to `git diff`
 diffront --cached
-diffront --stdout         # Finish review prints the review to stdout
 ```
 
 To run it as `git review foo..bar`, add a git alias:

@@ -48,14 +48,6 @@ actions!(
     ]
 );
 
-/// Where Finish review sends the review.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum FinishTarget {
-    Clipboard,
-    /// Print it and clear the comments, for a caller reading the review as it's sent.
-    Stdout,
-}
-
 const STATUS_NOTICE: Duration = Duration::from_secs(5);
 const LINE_NUMBER_WIDTH: f32 = 44.;
 const INLINE_COMMENT_INDENT: f32 = 118.;
@@ -209,7 +201,6 @@ pub struct DiffView {
     loading: Option<Task<()>>,
     status: Option<(SharedString, Task<()>)>,
     pull_request: Option<Task<()>>,
-    finish_target: FinishTarget,
 }
 
 impl DiffView {
@@ -217,7 +208,6 @@ impl DiffView {
         review: Review,
         repo: Repo,
         args: Vec<String>,
-        finish_target: FinishTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -277,7 +267,6 @@ impl DiffView {
             loading: None,
             status: None,
             pull_request: None,
-            finish_target,
         };
         view.reload_commits(window, cx);
         view
@@ -729,28 +718,24 @@ impl DiffView {
         self.show_status("Copied to clipboard".to_string(), cx);
     }
 
-    fn finish_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.finish_target {
-            FinishTarget::Clipboard => self.copy_comments(&CopyComments, window, cx),
-            FinishTarget::Stdout => {
-                self.save_draft(cx);
-                self.close_draft(window, cx);
-                self.close_finish_panel(window, cx);
-                if !self.has_anything_to_copy() {
-                    return;
-                }
-                let mut stdout = std::io::stdout();
-                if writeln!(stdout, "{}", self.export())
-                    .and_then(|()| stdout.flush())
-                    .is_err()
-                {
-                    self.show_status("Couldn't write to stdout".to_string(), cx);
-                    return;
-                }
-                self.clear_comments();
-                self.show_status("Sent review to stdout".to_string(), cx);
-            }
+    /// Prints the review and clears the comments, for an agent reading diffront's stdout.
+    fn echo_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_draft(cx);
+        self.close_draft(window, cx);
+        self.close_finish_panel(window, cx);
+        if !self.has_anything_to_copy() {
+            return;
         }
+        let mut stdout = std::io::stdout();
+        if writeln!(stdout, "{}", self.export())
+            .and_then(|()| stdout.flush())
+            .is_err()
+        {
+            self.show_status("Couldn't write to stdout".to_string(), cx);
+            return;
+        }
+        self.clear_comments();
+        self.show_status("Sent review to stdout".to_string(), cx);
     }
 
     fn clear_comments(&mut self) {
@@ -3131,14 +3116,10 @@ impl DiffView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (verb, finish_label) = match self.finish_target {
-            FinishTarget::Clipboard => ("copy", "Copy review"),
-            FinishTarget::Stdout => ("finish", "Finish"),
-        };
         let hint = if cfg!(target_os = "macos") {
-            format!("↵ to {verb} · ⇧↵ for a new line · Esc to close")
+            "↵ to copy · ⇧↵ for a new line · Esc to close"
         } else {
-            format!("Enter to {verb} · Shift+Enter for a new line · Esc to close")
+            "Enter to copy · Shift+Enter for a new line · Esc to close"
         };
         let hover = theme.hover;
         let mut entries = Vec::new();
@@ -3202,9 +3183,9 @@ impl DiffView {
             .on_action(cx.listener(|this, _: &CancelComment, window, cx| {
                 this.close_finish_panel(window, cx)
             }))
-            .on_action(
-                cx.listener(|this, _: &SaveComment, window, cx| this.finish_review(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &SaveComment, window, cx| {
+                this.copy_comments(&CopyComments, window, cx)
+            }))
             .child(
                 div()
                     .flex_shrink_0()
@@ -3231,10 +3212,17 @@ impl DiffView {
                             .items_center()
                             .gap_2()
                             .child(
-                                Self::button("copy-review", finish_label, theme)
+                                Self::button("copy-review", "Copy review", theme)
                                     .debug_selector(|| "copy-review".to_string())
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.finish_review(window, cx)
+                                        this.copy_comments(&CopyComments, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Self::button("echo-review", "Echo review", theme)
+                                    .debug_selector(|| "echo-review".to_string())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.echo_review(window, cx)
                                     })),
                             )
                             .child(
@@ -3663,16 +3651,8 @@ mod tests {
         });
         let review = Review::new("git diff HEAD".to_string(), Diff::parse(&patch));
         let repo = Repo::at(&std::env::temp_dir());
-        let (view, cx) = cx.add_window_view(|window, cx| {
-            DiffView::new(
-                review,
-                repo,
-                Vec::new(),
-                FinishTarget::Clipboard,
-                window,
-                cx,
-            )
-        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| DiffView::new(review, repo, Vec::new(), window, cx));
         cx.run_until_parked();
         (view, cx)
     }
@@ -3702,16 +3682,8 @@ mod tests {
         cx.update(DiffView::bind_keys);
         let review = Review::new("git diff HEAD".to_string(), Diff::parse(&patch));
         let repo = Repo::at(&dir);
-        let (view, cx) = cx.add_window_view(|window, cx| {
-            DiffView::new(
-                review,
-                repo,
-                Vec::new(),
-                FinishTarget::Clipboard,
-                window,
-                cx,
-            )
-        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| DiffView::new(review, repo, Vec::new(), window, cx));
         cx.run_until_parked();
         let commented = 3;
         view.update(cx, |view, _| view.review.set_comment(commented, "keep me"));
@@ -4232,14 +4204,13 @@ mod tests {
     }
 
     #[gpui::test]
-    fn finishing_to_stdout_clears_the_sent_comments(cx: &mut TestAppContext) {
+    fn echoing_the_review_clears_the_sent_comments(cx: &mut TestAppContext) {
         let (view, cx) = open(cx);
-        view.update(cx, |view, _| view.finish_target = FinishTarget::Stdout);
         click_row(&view, NEW_ROW, cx);
         cx.simulate_input("line note");
         click_selector("finish-review", cx);
         cx.simulate_input("ship it");
-        click_selector("copy-review", cx);
+        click_selector("echo-review", cx);
         assert!(!panel_is_open(&view, cx));
         assert_eq!(comment(&view, NEW_ROW, cx), None);
         assert!(view.read_with(cx, |view, _| view.overall.is_empty()));
@@ -4879,16 +4850,8 @@ mod tests {
             let repo = Repo::at(&self.path);
             let diff = repo.diff(&[]).unwrap();
             let review = Review::new(Repo::describe(&[]), diff);
-            let (view, cx) = cx.add_window_view(|window, cx| {
-                DiffView::new(
-                    review,
-                    repo,
-                    Vec::new(),
-                    FinishTarget::Clipboard,
-                    window,
-                    cx,
-                )
-            });
+            let (view, cx) = cx
+                .add_window_view(|window, cx| DiffView::new(review, repo, Vec::new(), window, cx));
             cx.run_until_parked();
             (view, cx)
         }
