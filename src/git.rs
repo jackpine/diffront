@@ -1,3 +1,4 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -57,7 +58,7 @@ pub enum Revision {
 }
 
 /// Identifies a `Revision` across reloads of the commit list.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RevisionKey {
     Commit(String),
     Staged,
@@ -368,6 +369,30 @@ impl Repo {
     }
 
     /// The diff for `git diff <args>`, or all uncommitted work when `args` is empty.
+    /// Hashes the patch behind `diff(args)`, to notice when it changes.
+    pub fn diff_fingerprint(&self, args: &[String]) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.patch(args).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Hashes the commit list under `args` and its uncommitted diffs, to notice when they change.
+    pub fn revisions_fingerprint(&self, args: &[String]) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        let keys = self
+            .revisions(args)
+            .map(|revisions| revisions.iter().map(Revision::key).collect::<Vec<_>>());
+        keys.hash(&mut hasher);
+        let uncommitted = keys
+            .iter()
+            .flatten()
+            .filter(|key| !matches!(key, RevisionKey::Commit(_)));
+        for key in uncommitted {
+            self.revision_patch(key).hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     pub fn diff(&self, args: &[String]) -> Result<Diff, String> {
         self.parse(&self.patch(args)?)
     }

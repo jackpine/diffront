@@ -49,6 +49,7 @@ actions!(
 );
 
 const STATUS_NOTICE: Duration = Duration::from_secs(5);
+const FRESHNESS_POLL: Duration = Duration::from_secs(2);
 const LINE_NUMBER_WIDTH: f32 = 44.;
 const INLINE_COMMENT_INDENT: f32 = 118.;
 const SIDE_COMMENT_INDENT: f32 = 74.;
@@ -155,7 +156,15 @@ struct FileFilter {
 struct PendingUpdate {
     args: Vec<String>,
     diff: Diff,
+    fingerprint: u64,
     carryover: Carryover,
+}
+
+/// Hashes of the git state behind the files diff and the commit list.
+#[derive(Clone, Copy, PartialEq)]
+struct Fingerprints {
+    files: u64,
+    commits: u64,
 }
 
 /// The main window: file list, scrollable diff, and comment editor.
@@ -199,6 +208,12 @@ pub struct DiffView {
     base_panel: Option<BasePanel>,
     pending_update: Option<PendingUpdate>,
     loading: Option<Task<()>>,
+    /// What's on screen was loaded from this state.
+    shown: Fingerprints,
+    /// The state as of the last check, which differs from `shown` once the view is stale.
+    latest: Fingerprints,
+    freshness_check: Option<Task<()>>,
+    _freshness_poll: Task<()>,
     status: Option<(SharedString, Task<()>)>,
     pull_request: Option<Task<()>>,
 }
@@ -228,6 +243,29 @@ impl DiffView {
                 this.run_search(cx);
             }
         });
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.check_freshness(cx);
+            }
+        })
+        .detach();
+        let freshness_poll = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(FRESHNESS_POLL).await;
+                let polled = this.update_in(cx, |this, window, cx| {
+                    if window.is_window_active() {
+                        this.check_freshness(cx);
+                    }
+                });
+                if polled.is_err() {
+                    break;
+                }
+            }
+        });
+        let shown = Fingerprints {
+            files: repo.diff_fingerprint(&args),
+            commits: 0,
+        };
         let mut view = Self {
             review,
             active: ViewKey::Files,
@@ -265,6 +303,10 @@ impl DiffView {
             base_panel: None,
             pending_update: None,
             loading: None,
+            shown,
+            latest: shown,
+            freshness_check: None,
+            _freshness_poll: freshness_poll,
             status: None,
             pull_request: None,
         };
@@ -1012,6 +1054,7 @@ impl DiffView {
             .filter(|key| self.review_for(&ViewKey::Revision(key.clone())).is_some())
             .collect();
         let reload = cx.background_spawn(async move {
+            let fingerprint = repo.revisions_fingerprint(&args);
             let revisions = repo.revisions(&args).unwrap_or_default();
             let patches: Vec<_> = loaded
                 .into_iter()
@@ -1020,12 +1063,14 @@ impl DiffView {
                     (key, patch)
                 })
                 .collect();
-            (revisions, patches)
+            (fingerprint, revisions, patches)
         });
         self.commits_load = Some(cx.spawn_in(window, async move |this, cx| {
-            let (revisions, patches) = reload.await;
+            let (fingerprint, revisions, patches) = reload.await;
             this.update_in(cx, |this, window, cx| {
                 this.commits_load = None;
+                this.shown.commits = fingerprint;
+                this.latest.commits = fingerprint;
                 this.finish_commits(revisions, patches, window, cx);
             })
             .ok();
@@ -1691,13 +1736,13 @@ impl DiffView {
         let repo = self.repo.clone();
         let patch = {
             let args = args.clone();
-            cx.background_spawn(async move { repo.diff(&args) })
+            cx.background_spawn(async move { (repo.diff_fingerprint(&args), repo.diff(&args)) })
         };
         self.loading = Some(cx.spawn_in(window, async move |this, cx| {
-            let patch = patch.await;
+            let (fingerprint, patch) = patch.await;
             this.update_in(cx, |this, window, cx| {
                 this.loading = None;
-                this.finish_load(args, patch, window, cx);
+                this.finish_load(args, fingerprint, patch, window, cx);
             })
             .ok();
         }));
@@ -1707,6 +1752,7 @@ impl DiffView {
     fn finish_load(
         &mut self,
         args: Vec<String>,
+        fingerprint: u64,
         patch: Result<Diff, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1726,6 +1772,8 @@ impl DiffView {
         self.show_tab(Tab::Files, window, cx);
         let diff = patch;
         if args == self.args && diff == self.review.diff {
+            self.shown.files = fingerprint;
+            self.latest.files = fingerprint;
             self.close_base_panel(window, cx);
             self.show_status("Already up to date".to_string(), cx);
             return;
@@ -1734,6 +1782,7 @@ impl DiffView {
         let update = PendingUpdate {
             args,
             diff,
+            fingerprint,
             carryover,
         };
         self.close_base_panel(window, cx);
@@ -1756,8 +1805,11 @@ impl DiffView {
         let PendingUpdate {
             args,
             diff,
+            fingerprint,
             carryover,
         } = update;
+        self.shown.files = fingerprint;
+        self.latest.files = fingerprint;
         let unmarked_files = carryover.unmarked_files;
         let top_row = self.top_row();
         let new_top =
@@ -1783,6 +1835,39 @@ impl DiffView {
             }
         };
         self.show_status(status, cx);
+    }
+
+    /// Whether Refresh would change what's on screen.
+    fn is_stale(&self) -> bool {
+        self.latest.commits != self.shown.commits
+            || (self.tab == Tab::Files && self.latest.files != self.shown.files)
+    }
+
+    fn check_freshness(&mut self, cx: &mut Context<Self>) {
+        let busy = self.loading.is_some() || self.commits_load.is_some();
+        if busy || self.freshness_check.is_some() {
+            return;
+        }
+        let repo = self.repo.clone();
+        let args = self.args.clone();
+        let check = cx.background_spawn(async move {
+            Fingerprints {
+                files: repo.diff_fingerprint(&args),
+                commits: repo.revisions_fingerprint(&args),
+            }
+        });
+        self.freshness_check = Some(cx.spawn(async move |this, cx| {
+            let latest = check.await;
+            this.update(cx, |this, cx| {
+                this.freshness_check = None;
+                let busy = this.loading.is_some() || this.commits_load.is_some();
+                if !busy && this.latest != latest {
+                    this.latest = latest;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
     }
 
     fn show_status(&mut self, text: String, cx: &mut Context<Self>) {
@@ -1822,6 +1907,21 @@ impl DiffView {
         Self::button_frame(id, theme)
             .children(self.icon(symbol, theme.text))
             .child(label.into())
+    }
+
+    /// Tinted when the repository has changed since the view was loaded.
+    fn refresh_button(&self, label: &'static str, theme: &Theme) -> Stateful<gpui::Div> {
+        let color = if self.is_stale() {
+            theme.accent
+        } else {
+            theme.text
+        };
+        Self::button_frame("refresh", theme)
+            .when(self.is_stale(), |button| {
+                button.border_color(theme.accent).text_color(theme.accent)
+            })
+            .children(self.icon(Symbol::Refresh, color))
+            .child(label)
     }
 
     fn icon(&self, symbol: Symbol, color: Hsla) -> Option<impl IntoElement + use<>> {
@@ -1927,7 +2027,7 @@ impl DiffView {
                     })),
             )
             .child(
-                self.symbol_button("refresh", Symbol::Refresh, refresh_label, theme)
+                self.refresh_button(refresh_label, theme)
                     .debug_selector(|| "refresh".to_string())
                     .py_1()
                     .on_click(
@@ -4894,6 +4994,26 @@ mod tests {
         let row = row_with_text(&view, "three", cx);
         assert_eq!(comment(&view, row, cx).as_deref(), Some("note"));
         assert!(view.read_with(cx, |view, _| view.pending_update.is_none()));
+    }
+
+    #[gpui::test]
+    fn changes_on_disk_mark_the_view_stale_until_refresh(cx: &mut TestAppContext) {
+        let repo = TestRepo::new("stale", "one\n");
+        repo.write("one\ntwo\n");
+        let (view, cx) = repo.open(cx);
+        let check = |view: &Entity<DiffView>, cx: &mut VisualTestContext| {
+            view.update(cx, |view, cx| view.check_freshness(cx));
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| view.is_stale())
+        };
+        assert!(!check(&view, cx));
+
+        repo.write("one\ntwo\nthree\n");
+        assert!(check(&view, cx));
+
+        click_selector("refresh", cx);
+        assert!(!view.read_with(cx, |view, _| view.is_stale()));
+        assert!(!check(&view, cx));
     }
 
     #[gpui::test]
